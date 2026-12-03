@@ -1,0 +1,356 @@
+# -*- coding: utf-8 -*-
+"""
+Testy bez okna (nie wymagają Tk, numpy ani internetu):   python -m unittest -v test_bdot
+Dane testowe powstają w katalogu tymczasowym i są usuwane po testach.
+"""
+import math
+import os
+import random
+import re
+import shutil
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+
+import geometry as geo
+import measure
+from models import SpatialGrid
+from parser import BdotParser, GmlReader
+from renderer import MapRenderer
+from styles import StyleBook
+from svg_canvas import SvgCanvas
+from view import View
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NS = ('xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:xlink="http://www.w3.org/1999/xlink" '
+      'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:ot="urn:gugik:specyfikacje:gmlas:bdot10k:1.0"')
+URN = 'srsName="urn:ogc:def:crs:EPSG::2180"'
+E0, N0 = 600000.0, 400000.0
+
+
+def _ring(pts):
+    return ' '.join(f'{n:.2f} {e:.2f}' for e, n in pts)                  # URN: północ wschód
+
+
+def _poly(outer, holes=(), srs=URN):
+    h = ''.join(f'<gml:interior><gml:LinearRing><gml:posList>{_ring(x)}</gml:posList></gml:LinearRing></gml:interior>' for x in holes)
+    return (f'<gml:Polygon {srs}><gml:exterior><gml:LinearRing><gml:posList>{_ring(outer)}</gml:posList>'
+            f'</gml:LinearRing></gml:exterior>{h}</gml:Polygon>')
+
+
+def _sq(e, n, s):
+    return [(e, n), (e + s, n), (e + s, n + s), (e, n + s), (e, n)]
+
+
+def _feat(cls, geom, extra=''):
+    return f'<gml:featureMember><ot:{cls}>{extra}<ot:geometria>{geom}</ot:geometria></ot:{cls}></gml:featureMember>'
+
+
+def make_dataset(folder):
+    def save(cls, items):
+        with open(os.path.join(folder, f'PL.PZGiK.370.2607__OT_{cls}.xml'), 'w', encoding='utf-8') as fh:
+            fh.write(f'<?xml version="1.0" encoding="UTF-8"?>\n<gml:FeatureCollection {NS}>\n' + '\n'.join(items) + '\n</gml:FeatureCollection>\n')
+    pt = lambda e, n: f'<gml:Point {URN}><gml:pos>{n} {e}</gml:pos></gml:Point>'
+    save('ADMS_P', [_feat('OT_ADMS_P', pt(E0 + 500, N0 + 500), '<ot:nazwa>Testowo</ot:nazwa><ot:rodzaj>wieś</ot:rodzaj>'),
+                    _feat('OT_ADMS_P', pt(E0 + 5000, N0 + 5000), '<ot:nazwa>Dalekowo</ot:nazwa><ot:rodzaj>wieś</ot:rodzaj>')])
+    hole = [(E0 + 300, N0 + 300), (E0 + 300, N0 + 700), (E0 + 700, N0 + 700), (E0 + 700, N0 + 300), (E0 + 300, N0 + 300)]
+    save('PTLZ_A', [_feat('OT_PTLZ_A', _poly(_sq(E0, N0, 1000), [hole]), '<ot:rodzaj>las</ot:rodzaj>'),
+                    _feat('OT_PTLZ_A', _poly(_sq(E0 + 10, N0 + 10, 50)), '<ot:koniecWersjiObiektu>2020-01-01</ot:koniecWersjiObiektu>')])
+    save('PTGN_A', [_feat('OT_PTGN_A', _poly(_sq(E0 + 330, N0 + 330, 60)))])        # w dziurze lasu, rysowany PRZED lasem
+    save('PTWP_A', [_feat('OT_PTWP_A', _poly(_sq(E0 + 400, N0 + 400, 200)))])
+    ms = (f'<gml:MultiSurface {URN}><gml:surfaceMember>{_poly(_sq(E0 + 100, N0 + 800, 60), srs="")}</gml:surfaceMember>'
+          f'<gml:surfaceMember>{_poly(_sq(E0 + 200, N0 + 800, 100), [[(E0 + 230, N0 + 830), (E0 + 230, N0 + 870), (E0 + 270, N0 + 870), (E0 + 270, N0 + 830), (E0 + 230, N0 + 830)]], srs="")}'
+          f'</gml:surfaceMember></gml:MultiSurface>')
+    save('BUBD_A', [_feat('OT_BUBD_A', ms, '<ot:funkcjaOgolnaBudynku xlink:href="https://x.pl/c/BUBD#1110"/><ot:nazwa xsi:nil="true"/>'),
+                    _feat('OT_BUBD_A', _poly(_sq(E0 + 20000, N0 + 20000, 30)))])
+    cur = (f'<gml:Curve {URN}><gml:segments><gml:LineStringSegment><gml:posList>{_ring([(E0, N0 + 100), (E0 + 100, N0 + 100)])}</gml:posList></gml:LineStringSegment>'
+           f'<gml:Arc><gml:posList>{_ring([(E0 + 100, N0 + 100), (E0 + 150, N0 + 150), (E0 + 100, N0 + 200)])}</gml:posList></gml:Arc></gml:segments></gml:Curve>')
+    ls3 = f'<gml:LineString {URN}><gml:posList srsDimension="3">' + ' '.join(f'{n:.2f} {e:.2f} 100.0' for e, n in [(E0, N0 + 900), (E0 + 500, N0 + 920), (E0 + 900, N0 + 900)]) + '</gml:posList></gml:LineString>'
+    save('SKDR_L', [_feat('OT_SKDR_L', cur, '<ot:klasaDrogi>G</ot:klasaDrogi>'), _feat('OT_SKDR_L', ls3, '<ot:klasaDrogi>GP</ot:klasaDrogi>')])
+    mp = f'<gml:MultiPoint {URN}><gml:pointMember><gml:Point><gml:pos>{N0 + 10} {E0 + 10}</gml:pos></gml:Point></gml:pointMember><gml:pointMember><gml:Point><gml:pos>{N0 + 20} {E0 + 20}</gml:pos></gml:Point></gml:pointMember></gml:MultiPoint>'
+    save('OIPR_P', [_feat('OT_OIPR_P', mp, '<ot:rodzaj>pomnik</ot:rodzaj>')])
+    with open(os.path.join(folder, 'metadane.xml'), 'w') as fh:
+        fh.write('<?xml version="1.0"?><meta><a>1</a></meta>')
+
+
+class GeometryTests(unittest.TestCase):
+    def test_area_centroid_azimuth(self):
+        sq = [(0, 0), (4, 0), (4, 3), (0, 3)]
+        self.assertAlmostEqual(geo.signed_area(sq), 12)
+        self.assertLess(geo.signed_area(sq[::-1]), 0)
+        self.assertAlmostEqual(geo.polygon_area([sq, [(1, 1), (2, 1), (2, 2), (1, 2)]]), 11)
+        self.assertEqual(geo.ring_centroid(sq), (2.0, 1.5))
+        self.assertAlmostEqual(geo.signed_area([(E0 + x, N0 + y) for x, y in sq]), 12, places=6)   # stabilność na dużych współrzędnych
+        self.assertAlmostEqual(geo.azimuth((0, 0), (1, 0)), 90)
+        self.assertAlmostEqual(geo.azimuth((0, 0), (-1, 0)), 270)
+
+    def test_distance_point_segment_regression(self):
+        # w oryginalnym kodzie brakowało **2 – dla punktu 4 m od odcinka zwracano 2.0
+        self.assertAlmostEqual(geo.dist_point_segment(3, 4, 0, 0, 10, 0), 4.0)
+        self.assertAlmostEqual(geo.dist_point_segment(-3, 4, 0, 0, 10, 0), 5.0)
+        self.assertAlmostEqual(geo.dist_point_polyline(5, 1, [(0, 0), (10, 0), (10, 10)]), 1.0)
+
+    def test_point_in_polygon_with_hole(self):
+        ring, hole = [(0, 0), (10, 0), (10, 10), (0, 10)], [(3, 3), (3, 7), (7, 7), (7, 3)]
+        self.assertTrue(geo.point_in_polygon(1, 1, [ring, hole]))
+        self.assertFalse(geo.point_in_polygon(5, 5, [ring, hole]))
+        self.assertFalse(geo.point_in_polygon(11, 5, [ring, hole]))
+
+    def test_simplification_stays_within_tolerance(self):
+        circle = [(100 * math.cos(a * math.pi / 180), 100 * math.sin(a * math.pi / 180)) for a in range(360)]
+        s = geo.simplify_ring(circle, 1.0)
+        self.assertTrue(8 < len(s) < 120)
+        self.assertTrue(all(geo.dist_point_polyline(x, y, s, closed=True) <= 1.0 + 1e-9 for x, y in circle))
+        self.assertEqual(geo.simplify_ring([(0, 0), (1e-3, 0), (0, 1e-3), (1e-3, 1e-3)], 5.0), [])
+
+    def test_clipping(self):
+        rect = (0, 0, 10, 10)
+        for pl in geo.clip_polyline([(-5, 5), (5, 5), (5, 15), (15, 15), (15, 5), (5, 5)], rect):
+            self.assertTrue(all(0 <= x <= 10 and 0 <= y <= 10 for x, y in pl))
+        self.assertEqual(geo.clip_polyline([(-5, -5), (-1, -9)], rect), [])
+        self.assertEqual(geo.clip_polyline([(1, 1), (2, 2), (3, 1)], rect), [[(1, 1), (2, 2), (3, 1)]])
+        self.assertAlmostEqual(abs(geo.signed_area(geo.clip_ring([(-5, -5), (15, -5), (15, 15), (-5, 15)], rect))), 100)
+
+    def test_arc(self):
+        arc = geo.arc_through_3_points((10, 0), (10 * math.cos(math.pi / 4), 10 * math.sin(math.pi / 4)), (0, 10))
+        self.assertTrue(all(abs(math.hypot(x, y) - 10) < 1e-6 for x, y in arc))
+        self.assertEqual((arc[0], arc[-1]), ((10, 0), (0, 10)))
+        self.assertEqual(geo.arc_through_3_points((0, 0), (1, 1), (2, 2)), [(0, 0), (1, 1), (2, 2)])
+
+    def test_labels_points(self):
+        u = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]            # wklęsły: środek ciężkości poza figurą
+        self.assertFalse(geo.point_in_ring(*geo.ring_centroid(u), u))
+        self.assertTrue(geo.point_in_ring(*geo.interior_point([u]), u))
+        x, y, ang = geo.polyline_midpoint([(0, 0), (4, 0), (4, 10)])
+        self.assertAlmostEqual(x, 4); self.assertAlmostEqual(y, 3); self.assertAlmostEqual(ang, math.pi / 2)
+
+    def test_bridge_holes_matches_true_point_in_polygon(self):
+        rnd = random.Random(7)
+        def star(cx, cy, r0, r1, n):
+            return [(cx + (r0 + (r1 - r0) * rnd.random()) * math.cos(2 * math.pi * i / n),
+                     cy + (r0 + (r1 - r0) * rnd.random()) * math.sin(2 * math.pi * i / n)) for i in range(n)]
+        checked = 0
+        for _ in range(120):
+            outer = star(0, 0, 60, 100, rnd.randint(8, 40))
+            holes = []
+            for hx, hy in [(-40, -10), (35, 20), (0, -45), (5, 40)][:rnd.randint(1, 4)]:
+                h = star(hx, hy, 6, 14, rnd.randint(4, 10))
+                if all(geo.point_in_ring(x, y, outer) for x, y in h) and all(
+                        math.hypot(hx - c[0], hy - c[1]) > 32 for c in (geo.ring_centroid(g) for g in holes)):
+                    holes.append(h)
+            if not holes:
+                continue
+            merged = geo.bridge_holes(outer, holes)
+            for _ in range(150):
+                x, y = rnd.uniform(-110, 110), rnd.uniform(-110, 110)
+                self.assertEqual(geo.point_in_polygon(x, y, [outer] + holes), geo.point_in_ring(x, y, merged))
+                checked += 1
+        self.assertGreater(checked, 5000)
+
+
+class DataTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='bdot_test_')
+        cls.data = os.path.join(cls.tmp, 'BDOT10k')
+        os.makedirs(cls.data)
+        make_dataset(cls.data)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def load(self, **kw):
+        bbox = kw.pop('bbox', None)
+        p = BdotParser(self.data, **kw)
+        g, layers = SpatialGrid(), {}
+        p.load(g, layers, bbox)
+        return p, g, layers
+
+    def test_scan_places_and_history(self):
+        p, g, layers = self.load()
+        self.assertEqual(p.class_codes(), ['ADMS_P', 'BUBD_A', 'OIPR_P', 'PTGN_A', 'PTLZ_A', 'PTWP_A', 'SKDR_L'])   # metadane.xml pominięty
+        self.assertEqual([x[0] for x in p.places()], ['Dalekowo', 'Testowo'])
+        self.assertEqual(p.stats['historical_skipped'], 1)
+        self.assertEqual(len(g), 10)
+        self.assertEqual((layers['BUBD_A'].kind, layers['SKDR_L'].kind, layers['OIPR_P'].kind), ('polygon', 'line', 'point'))
+        self.assertEqual(len(self.load(only_current=False)[1]), 11)
+
+    def test_geometry_types(self):
+        _, g, _ = self.load()
+        by = {}
+        for f in g.features.values():
+            by.setdefault(f.layer, []).append(f)
+        forest = by['PTLZ_A'][0]
+        self.assertEqual(forest.bbox, (E0, N0, E0 + 1000, N0 + 1000))                    # x = wschód, y = północ
+        self.assertAlmostEqual(forest.area(), 1000 * 1000 - 400 * 400)
+        self.assertTrue(forest.contains_point(E0 + 100, N0 + 100, 1))
+        self.assertFalse(forest.contains_point(E0 + 500, N0 + 500, 1))                   # w dziurze
+        b = by['BUBD_A'][0]                                                              # MultiSurface: dziura należy do 2. wielokąta
+        self.assertEqual([len(r) for r in b.parts], [1, 2])
+        self.assertAlmostEqual(b.area(), 60 * 60 + 100 * 100 - 40 * 40)
+        self.assertEqual(b.attrs['funkcjaOgolnaBudynku'], '1110')
+        self.assertNotIn('nazwa', b.attrs)                                               # xsi:nil
+        road = [f for f in by['SKDR_L'] if f.attrs['klasaDrogi'] == 'G'][0]
+        self.assertAlmostEqual(road.length(), 100 + math.pi * 50, delta=0.5)             # odcinek + półokrąg
+        gp = [f for f in by['SKDR_L'] if f.attrs['klasaDrogi'] == 'GP'][0]
+        self.assertEqual(gp.parts[0][0], (E0, N0 + 900))
+        self.assertEqual(len(by['OIPR_P'][0].parts), 2)                                  # MultiPoint
+
+    def test_axis_order_rules(self):
+        def read(srs, axis='auto'):
+            xml = (f'<c xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:ot="u"><gml:featureMember><ot:OT_ADMS_P><ot:geometria>'
+                   f'<gml:Point {srs}><gml:pos>400000 600000</gml:pos></gml:Point></ot:geometria></ot:OT_ADMS_P></gml:featureMember></c>')
+            import io
+            return GmlReader(axis).read(io.BytesIO(xml.encode()))[0].parts[0]
+        self.assertEqual(read('srsName="urn:ogc:def:crs:EPSG::2180"'), (600000.0, 400000.0))
+        self.assertEqual(read('srsName="EPSG:2180"'), (400000.0, 600000.0))
+        self.assertEqual(read('srsName="urn:ogc:def:crs:EPSG::2180"', 'xy'), (400000.0, 600000.0))
+        self.assertEqual(read('srsName="EPSG:2180"', 'yx'), (600000.0, 400000.0))
+
+    def test_bbox_filter_zip_cache_and_errors(self):
+        p, g, _ = self.load(bbox=(E0 - 1500 + 500, N0 - 1500 + 500, E0 + 2500, N0 + 2500))
+        self.assertGreaterEqual(p.stats['outside_skipped'], 2)
+        self.assertEqual(p.place_bbox('Testowo', 100), (E0 + 400, N0 + 400, E0 + 600, N0 + 600))
+        self.assertIsNone(p.place_bbox('Nie ma', 100))
+        zp = os.path.join(self.tmp, 'paczka.zip')
+        with zipfile.ZipFile(zp, 'w') as z:
+            for fn in os.listdir(self.data):
+                z.write(os.path.join(self.data, fn), f'PL.PZGiK.370.2607/BDOT10k/{fn}')
+        pz = BdotParser(zp)
+        gz = SpatialGrid()
+        pz.load(gz, {})
+        self.assertEqual(len(gz), 10)
+        cache = os.path.join(self.data, '.bdot_cache_viewer')
+        self.assertTrue(os.path.isdir(cache))
+        self.assertEqual(len(BdotParser(self.data).class_codes()), 7)                    # katalog cache nie jest danymi
+        for fn in os.listdir(cache):                                                     # uszkodzony cache -> wczytanie od nowa
+            with open(os.path.join(cache, fn), 'wb') as fh:
+                fh.write(b'garbage')
+        self.assertEqual(len(self.load()[1]), 10)
+        broken = os.path.join(self.data, 'PL.X__OT_PTTR_A.xml')
+        with open(broken, 'w') as fh:
+            fh.write('<broken')
+        try:
+            p4, g4, _ = self.load()
+            self.assertEqual(len(p4.errors), 1)
+            self.assertEqual(len(g4), 10)
+        finally:
+            os.remove(broken)
+        with self.assertRaises(FileNotFoundError):
+            BdotParser(os.path.join(self.tmp, 'nie_ma'))
+
+
+class ViewStyleMeasureTests(unittest.TestCase):
+    def test_view(self):
+        v = View(1000, 600, 96)
+        v.fit((E0, N0, E0 + 1000, N0 + 500))
+        self.assertEqual(v.to_screen(v.cx, v.cy), (500.0, 300.0))
+        self.assertGreater(v.to_screen(E0, N0)[1], v.to_screen(E0, N0 + 500)[1])         # północ u góry
+        p0 = v.to_world(700, 150)
+        v.zoom_at(700, 150, 2.0)
+        p1 = v.to_world(700, 150)
+        self.assertAlmostEqual(p0[0], p1[0]); self.assertAlmostEqual(p0[1], p1[1])
+        v.set_denominator(10000)
+        self.assertAlmostEqual(v.denominator(), 10000, places=4)
+        self.assertAlmostEqual(View(10, 10, 96).mm_to_px(25.4), 96)
+        h = View(); h.cx = 1; h.remember(); h.cx = 2; h.remember(); h.cx = 3
+        self.assertTrue(h.back() and h.cx == 2 and h.back() and h.cx == 1 and not h.back())
+        self.assertTrue(h.forward() and h.cx == 2)
+        h.fit((5, 5, 5, 5))                                                              # zdegenerowana ramka nie wywala programu
+
+    def test_styles_backward_compatible(self):
+        s = StyleBook.load(os.path.join(HERE, 'styles.json'))
+        self.assertIsNone(s.error)
+        self.assertEqual(s.rule('SKDR_L', {'klasaDrogi': 'S'}, 'SK', 'line')['fill'], '#ff5555')
+        r = s.rule('SKDR_L', {'klasaDrogi': 'I'}, 'SK', 'line')                          # reguła uzupełnia „default”
+        self.assertEqual((r['fill'], r['dash'], r['double']), ('', (4, 4), True))
+        self.assertEqual(s.rule('SKDR_L', {'klasaDrogi': 'zz'}, 'SK', 'line')['fill'], '#ffffff')
+        self.assertEqual(s.rule('KUXX_A', {}, 'KU', 'polygon'), {'fill': '', 'outline': '#df65b0'})   # nieznana klasa: sam obrys
+        self.assertEqual(s.rule('PTXX_A', {}, 'PT', 'polygon')['fill'], '#d9f0d3')
+        self.assertFalse(s.in_scale('BUBD_A', 100000))
+        self.assertTrue(s.in_scale('BUBD_A', 5000))
+        self.assertIsNotNone(s.label_spec('ADMS_P'))
+        broken = StyleBook.load(os.path.join(HERE, 'nie_ma.json'))
+        self.assertTrue(broken.error)
+        self.assertEqual(broken.rule('X_A', {}, 'BU', 'polygon')['fill'], '#e68a8a')
+
+    def test_measure(self):
+        self.assertEqual(measure.describe([(0, 0)], 'length'), measure.HINT)
+        t = measure.describe([(0, 0), (0, 100), (100, 100)], 'length')
+        self.assertIn('200.00 m', t); self.assertIn('azymut 90.0°', t)
+        t = measure.describe([(0, 0), (0, 100), (100, 100), (100, 0)], 'area', True)
+        self.assertIn('10 000.0 m² (1.0000 ha)', t); self.assertIn('400.00 m', t)
+
+
+class RenderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='bdot_test_')
+        os.makedirs(os.path.join(cls.tmp, 'd'))
+        make_dataset(os.path.join(cls.tmp, 'd'))
+        cls.styles = StyleBook.load(os.path.join(HERE, 'styles.json'))
+        cls.grid, cls.layers = SpatialGrid(), {}
+        BdotParser(os.path.join(cls.tmp, 'd')).load(cls.grid, cls.layers)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def draw(self, view, styles=None, labels=True):
+        cv = SvgCanvas(view.w, view.h, view.dpi)
+        r = MapRenderer(cv, styles or self.styles)
+        r.render(self.grid, self.layers, view, labels)
+        r.draw_scale_bar(view)
+        return cv.to_string(), r
+
+    def village_view(self):
+        v = View(1100, 800, 96)
+        v.fit((E0 - 20, N0 - 20, E0 + 1020, N0 + 1000), 0.02)
+        return v
+
+    def test_holes_are_real_holes(self):
+        svg, _ = self.draw(self.village_view())
+        ET.fromstring(svg.encode('utf-8'))                                               # poprawny XML
+        forest = [l for l in svg.split('\n') if 'fill="#2ca25f"' in l]
+        self.assertEqual(len(forest), 1)                                                 # jeden wielokąt z „mostkiem”
+        self.assertIn('stroke="none"', forest[0])                                        # bez widocznego szwu
+        self.assertEqual(len(re.findall(r'<polyline[^>]*stroke="#186539"', svg)), 2)     # obrys zewnętrzny + obrys dziury
+        self.assertIsNone(re.search(r'<polygon[^>]*fill="#f5f5f5"', svg))                # brak „zamalowywania” dziur kolorem tła
+        self.assertLess(svg.index('fill="#e8e4d8"'), svg.index('fill="#2ca25f"'))        # PTGN (pod lasem) narysowany wcześniej
+
+    def test_clipping_keeps_coordinates_bounded(self):
+        v = View(900, 600, 96)
+        v.cx, v.cy = E0 + 120, N0 + 150
+        v.set_denominator(150)
+        svg, r = self.draw(v)
+        nums = [float(x) for pts in re.findall(r'points="([^"]+)"', svg) for x in re.split(r'[ ,]', pts)]
+        self.assertTrue(nums)
+        self.assertLessEqual(max(abs(n) for n in nums), 900 + r.CLIP_MARGIN + 1)
+
+    def test_scale_range_labels_colors_visibility(self):
+        v = self.village_view()
+        far = View(1100, 800, 96)
+        far.cx, far.cy = E0 + 500, N0 + 500
+        far.set_denominator(200000)
+        _, r = self.draw(far)
+        self.assertEqual(r.hidden_layers, 2)                                             # BUBD_A i OIPR_P poza zakresem skali
+        svg, _ = self.draw(v)
+        self.assertIn('>Testowo</text>', svg)                                            # etykieta miejscowości
+        self.assertNotIn('>Testowo</text>', self.draw(v, labels=False)[0])
+        self.layers['BUBD_A'].user_color = '#00ff00'
+        self.assertIn('fill="#00ff00"', self.draw(v)[0])
+        self.layers['BUBD_A'].user_color = None
+        self.layers['PTLZ_A'].visible = False
+        self.assertNotIn('#2ca25f', self.draw(v)[0])
+        self.layers['PTLZ_A'].visible = True
+        self.layers['SKDR_L'].width = 3
+        thick = max(float(m) for m in re.findall(r'stroke="#ffffff" stroke-width="([\d.]+)"', self.draw(v)[0]))
+        self.layers['SKDR_L'].width = 1
+        thin = max(float(m) for m in re.findall(r'stroke="#ffffff" stroke-width="([\d.]+)"', self.draw(v)[0]))
+        self.assertAlmostEqual(thick / thin, 3, places=3)                                # kontrolka grubości działa
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
