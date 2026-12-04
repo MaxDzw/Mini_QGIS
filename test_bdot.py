@@ -25,7 +25,7 @@ import svg_symbols as svgs
 from models import SpatialGrid
 from parser import BdotParser, GmlReader
 from renderer import MapRenderer
-from styles import StyleBook
+from styles import StyleBook, attribute_hints
 from svg_canvas import SvgCanvas
 from view import View
 
@@ -285,6 +285,17 @@ class ViewStyleMeasureTests(unittest.TestCase):
         broken = StyleBook.load(os.path.join(HERE, 'nie_ma.json'))
         self.assertTrue(broken.error)
         self.assertEqual(broken.rule('X_A', {}, 'BU', 'polygon')['fill'], '#e68a8a')
+
+    def test_attribute_hints_and_real_oipr_values(self):
+        from models import Feature
+        feats = [Feature(i, 'X_P', 'XX', 'point', [(0, 0)], (0, 0, 0, 0),
+                         {'Klasa': 'OT_X_P', 'lokalnyId': str(i), 'rodzaj': v, 'nazwa': 'n', 'jeden': 'x'})
+                 for i, v in enumerate(['a', 'a', 'b'])]
+        self.assertEqual(attribute_hints(feats), [('rodzaj', [('a', 2), ('b', 1)])])      # bez id-ków, nazw i stałych
+        book = StyleBook.load(os.path.join(HERE, 'styles.json'))
+        for value, shape in (('drzewo lub grupa drzew', 'tree'), ('mały las', 'tree'), ('kępa krzewów lub kosodrzewiny', 'circle')):
+            self.assertEqual(book.rule('OIPR_P', {'rodzaj': value}, 'OI', 'point')['shape'], shape)
+        self.assertEqual(book.rule('OIPR_P', {'rodzaj': 'kapliczka'}, 'OI', 'point')['shape'], 'cross')   # stare reguły zostały
 
     def test_measure(self):
         self.assertEqual(measure.describe([(0, 0)], 'length'), measure.HINT)
@@ -592,6 +603,89 @@ class ImporterTests(unittest.TestCase):
         info = merged.explain('OIPR_P', {'rodzaj': 'kapliczka'}, 'OI', 'point')
         self.assertEqual((info['source'], info['how']), ('GUGiK (symbols_gugik.json)', "reguła rodzaj='kapliczka'"))
         self.assertEqual(describe_point_styles(grid, {}, merged), ['W wczytanych danych nie ma klas punktowych (…_P).'])
+
+    def test_zip_nested_folder_wrong_folder_and_report(self):
+        with tempfile.TemporaryDirectory(prefix='bdot_zip_') as tmp:
+            zp = os.path.join(tmp, 'BDOT10k_GML_SHP-master.zip')                      # układ jak „Download ZIP” z GitHuba
+            with zipfile.ZipFile(zp, 'w') as z:
+                for d, _, files in os.walk(self.repo):
+                    for f in files:
+                        p = os.path.join(d, f)
+                        z.write(p, 'BDOT10k_GML_SHP-master/' + os.path.relpath(p, self.repo).replace(os.sep, '/'))
+                z.writestr('BDOT10k_GML_SHP-master/README.md', 'nic')
+            with open(zp, 'rb') as fh:
+                zip_hash = hashlib.sha1(fh.read()).hexdigest()
+            from_zip, _, _ = gugik.convert_repo(zp)
+            from_dir, _, _ = gugik.convert_repo(self.repo)
+            self.assertEqual(from_zip, from_dir)                                        # ZIP daje ten sam wynik co folder
+            with open(zp, 'rb') as fh:
+                self.assertEqual(hashlib.sha1(fh.read()).hexdigest(), zip_hash)         # ZIP nietknięty
+            deep = os.path.join(tmp, 'a', 'b', 'BDOT10k_GML_SHP-master')
+            shutil.copytree(self.repo, deep)
+            self.assertEqual(gugik.find_repo(os.path.join(tmp, 'a')), deep)             # repozytorium w podfolderze
+            data = os.path.join(tmp, 'PL.PZGiK.330.1408', 'BDOT10k')
+            os.makedirs(data)
+            with open(os.path.join(data, 'PL.PZGiK.330.1408__OT_BUBD_A.xml'), 'w') as fh:
+                fh.write('<x/>')
+            with self.assertRaises(FileNotFoundError) as cm:
+                gugik.convert_repo(data)                                                # folder z DANYMI zamiast repozytorium
+            self.assertIn('DANYMI', str(cm.exception))
+            self.assertIn('Download ZIP', str(cm.exception))
+            empty = os.path.join(tmp, 'pusty')
+            os.makedirs(empty)
+            with self.assertRaises(FileNotFoundError) as cm:
+                gugik.convert_repo(empty)
+            self.assertNotIn('DANYMI', str(cm.exception))
+            rep = os.path.join(tmp, 'raport.txt')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gugik.main([zp, '--out', os.path.join(tmp, 'o.json'), '--raport', rep]), 0)
+            with open(rep, encoding='utf-8') as fh:
+                text = fh.read()
+            self.assertIn('OK OIPR_P', text)
+            self.assertIn('POMINIĘTO ADMS_P', text)                                     # polskie znaki zapisane poprawnie
+
+    def test_opt_in_download(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(prefix='bdot_dl_') as tmp:
+            zp = os.path.join(tmp, 'repo.zip')
+            with zipfile.ZipFile(zp, 'w') as z:
+                for d, _, files in os.walk(self.repo):
+                    for f in files:
+                        p = os.path.join(d, f)
+                        z.write(p, 'BDOT10k_GML_SHP-master/' + os.path.relpath(p, self.repo).replace(os.sep, '/'))
+            uri = Path(zp).as_uri()
+            dest = os.path.join(tmp, 'got.zip')
+            used, size = gugik.download_zip(['file:///nie/ma/takiego.zip', uri], dest)      # pierwszy adres zawodzi, drugi działa
+            self.assertEqual((used, size), (uri, os.path.getsize(zp)))
+            with self.assertRaises(gugik.DownloadError) as cm:                               # błąd zawiera adres do ręcznego pobrania
+                gugik.download_zip(['file:///nie/ma/takiego.zip'], dest)
+            self.assertIn(gugik.REPO_URL, str(cm.exception))
+            txt = os.path.join(tmp, 'x.txt')
+            with open(txt, 'w') as fh:
+                fh.write('to nie jest zip')
+            with self.assertRaisesRegex(gugik.DownloadError, 'nie jest archiwum ZIP'):
+                gugik.download_zip([Path(txt).as_uri()], dest)
+            with self.assertRaisesRegex(gugik.DownloadError, 'większy niż'):
+                gugik.download_zip([uri], dest, max_bytes=100)                               # twardy limit rozmiaru
+            with self.assertRaisesRegex(gugik.DownloadError, 'dozwolone tylko'):
+                gugik.download_zip(['ftp://example.com/x.zip'], dest)
+            before = set(os.listdir(tempfile.gettempdir()))
+            out = os.path.join(tmp, 'dl.json')
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gugik.main(['--pobierz', uri, '--out', out]), 0)            # niestandardowy adres
+                old = gugik.ZIP_URLS
+                gugik.ZIP_URLS = ('file:///nie/ma.zip', uri)                                  # --pobierz bez adresu: lista GitHuba (podmieniona)
+                try:
+                    self.assertEqual(gugik.main(['--pobierz', '--out', out]), 0)
+                finally:
+                    gugik.ZIP_URLS = old
+                self.assertEqual(gugik.main(['--pobierz', 'file:///nie/ma.zip', '--out', out]), 3)
+                for bad in ([], [self.repo, '--pobierz']):                                    # trzeba wybrać dokładnie jedno źródło
+                    with self.assertRaises(SystemExit):
+                        gugik.main(bad)
+            self.assertEqual(set(os.listdir(tempfile.gettempdir())) - before - {os.path.basename(tmp)}, set())   # brak śmieci w TEMP
+            with open(out, encoding='utf-8') as fh:
+                self.assertIn('OIPR_P', json.load(fh))
 
     def test_symbol_rendering_holes_and_scaling_stroke(self):
         sym = {'ring': [{'type': 'polygon', 'pts': [[-1, -1], [1, -1], [1, 1], [-1, 1]], 'holes': [[[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]]],

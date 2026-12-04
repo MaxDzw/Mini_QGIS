@@ -205,6 +205,26 @@ class StyleBook:
         return spec
 
 
+_HINT_IGNORED = {'Klasa', 'lokalnyId', 'przestrzenNazw', 'wersjaId', 'poczatekWersjiObiektu', 'koniecWersjiObiektu',
+                 'startObiekt', 'koniecObiekt', 'idIIP', 'nazwa', 'x_kod'}
+
+
+def attribute_hints(feats, max_attrs=4, max_values=6):
+    """Atrybuty o niewielu wartościach (nadają się na reguły stylu): [(nazwa, [(wartość, liczba), ...])]."""
+    counts = {}
+    for f in feats:
+        for k, v in f.attrs.items():
+            counts.setdefault(k, {})
+            counts[k][v] = counts[k].get(v, 0) + 1
+    hints = []
+    for k in sorted(counts):
+        c = counts[k]
+        if k in _HINT_IGNORED or k.lower().endswith('id') or not 2 <= len(c) <= 12 or any(len(v) > 40 for v in c):
+            continue
+        hints.append((k, sorted(c.items(), key=lambda kv: -kv[1])[:max_values]))
+    return hints[:max_attrs]
+
+
 def describe_point_styles(grid, layers, styles, dpi=96.0, max_values=12):
     """Raport tekstowy: dla każdej klasy punktowej – skąd styl i jakie wartości atrybutu dostają jaki znak."""
     lines = []
@@ -228,4 +248,7 @@ def describe_point_styles(grid, layers, styles, dpi=96.0, max_values=12):
             lines.append(f'    {label:<34} x{len(fl):<5} -> {e["draws"]}, {size:g} mm = {size * dpi / 25.4:.0f} px   [{e["how"]}]')
         if len(groups) > max_values:
             lines.append(f'    … oraz {len(groups) - max_values} innych wartości')
+        if not ak:                                              # klasa bez reguł po atrybucie – pokaż, po czym można je zrobić
+            for name, vals in attribute_hints(feats):
+                lines.append(f'    atrybut {name}: ' + ', '.join(f'{v!r} x{n}' for v, n in vals))
     return lines

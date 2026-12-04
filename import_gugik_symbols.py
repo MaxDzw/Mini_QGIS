@@ -6,7 +6,9 @@ Narzędzie czyta LOKALNĄ kopię repozytorium BDOT10k_GML_SHP (layer_specs.py + 
 TYLKO DO ODCZYTU – niczego w nim nie zmienia i nie łączy się z siecią. Wynik trafia do pliku w formacie
 styles.json, który program wczytuje automatycznie jako „nakładkę” na styles.json.
 
-    python import_gugik_symbols.py  C:\\sciezka\\do\\BDOT10k_GML_SHP
+    python import_gugik_symbols.py  C:\\sciezka\\do\\BDOT10k_GML_SHP          (folder repozytorium)
+    python import_gugik_symbols.py  C:\\Pobrane\\BDOT10k_GML_SHP-master.zip      (albo prosto plik ZIP z GitHuba)
+    python import_gugik_symbols.py  --pobierz                                    (pobierz z GitHuba automatycznie – internet!)
     python import_gugik_symbols.py  C:\\sciezka\\do\\BDOT10k_GML_SHP  --out symbols_gugik.json  --klasy OIPR_P,OIKM_P
 
 Zakres: klasy punktowe (…_P) ze stylami QML typu singleSymbol / categorizedSymbol oparte na zwykłym polu
@@ -25,11 +27,21 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 
 import svg_symbols as sv
 
+REPO_URL = 'https://github.com/GlownyUrzadGeodezjiIKartografii/BDOT10k_GML_SHP'
+# „HEAD” = domyślna gałąź repozytorium; gałęzie master / main jako zapas (nie mam jak sprawdzić, która jest domyślna)
+ZIP_URLS = (REPO_URL + '/archive/HEAD.zip', REPO_URL + '/archive/refs/heads/master.zip', REPO_URL + '/archive/refs/heads/main.zip')
+MAX_DOWNLOAD = 300 * 1024 * 1024          # twardy limit rozmiaru pobierania
 REFERENCE_SCALE = 10000.0                 # style wtyczki są przygotowane dla skali 1:10 000
 LICENCE_NOTE = ('Znaki wygenerowane z repozytorium GUGiK BDOT10k_GML_SHP '
                 '(https://github.com/GlownyUrzadGeodezjiIKartografii/BDOT10k_GML_SHP), licencja GPL-3.0.')
@@ -363,11 +375,77 @@ class Converter:
 # ---------------------------------------------------------------------------
 # Całe repozytorium
 # ---------------------------------------------------------------------------
-def find_repo(path):
-    for cand in (path, os.path.join(path, 'BDOT10k_GML_SHP')):
-        if os.path.isfile(os.path.join(cand, 'layer_specs.py')) and os.path.isdir(os.path.join(cand, 'BDOT10k_QML')):
-            return cand
+class DownloadError(Exception):
+    pass
+
+
+def download_zip(urls, dest, max_bytes=MAX_DOWNLOAD, timeout=60):
+    """Pobiera pierwszy działający URL z listy do pliku `dest` i sprawdza, że to ZIP. -> (url, rozmiar w bajtach).
+    Pobrane pliki nigdy nie są wykonywane – layer_specs.py czytamy przez ast.literal_eval."""
+    errors = []
+    for url in urls:
+        if urllib.parse.urlparse(url).scheme not in ('https', 'http', 'file'):
+            errors.append(f'{url}: dozwolone tylko adresy https / http / file')
+            continue
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'bdot-viewer-import/1.0'})
+            size = 0
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, 'wb') as out:
+                while True:
+                    chunk = resp.read(1 << 16)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > max_bytes:
+                        limit = f'{max_bytes / 1048576:g} MB' if max_bytes >= 1048576 else f'{max_bytes} B'
+                        raise DownloadError(f'plik większy niż {limit} – przerwano')
+                    out.write(chunk)
+            if not zipfile.is_zipfile(dest):
+                raise DownloadError('pobrany plik nie jest archiwum ZIP')
+            return url, size
+        except urllib.error.HTTPError as e:                       # przed URLError (HTTPError jest jego podklasą)
+            errors.append(f'{url}: HTTP {e.code} {e.reason}')
+        except (urllib.error.URLError, OSError, DownloadError, ValueError) as e:
+            errors.append(f'{url}: {getattr(e, "reason", e)}')
+    raise DownloadError('Nie udało się pobrać repozytorium:\n  ' + '\n  '.join(errors) +
+                        f'\nPobierz ZIP ręcznie ze strony {REPO_URL} (Code -> Download ZIP) i podaj jego ścieżkę.')
+
+
+def find_repo(path, max_depth=4):
+    """Folder repozytorium (zawiera layer_specs.py i BDOT10k_QML): podany folder albo któryś z jego podfolderów."""
+    if not os.path.isdir(path):
+        return None
+    base = path.rstrip(os.sep).count(os.sep)
+    for root, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+        if root.count(os.sep) - base >= max_depth:
+            dirs[:] = []
+        if 'layer_specs.py' in files and os.path.isdir(os.path.join(root, 'BDOT10k_QML')):
+            return root
     return None
+
+
+def looks_like_data(path):
+    """Czy folder wygląda na DANE BDOT10k (pliki OT_*.xml / *.gml), a nie na repozytorium znaków?"""
+    if not os.path.isdir(path):
+        return False
+    base = path.rstrip(os.sep).count(os.sep)
+    for root, dirs, files in os.walk(path):
+        if root.count(os.sep) - base >= 2:
+            dirs[:] = []
+        if any(f.startswith('PL.') and f.lower().endswith(('.xml', '.gml')) or re.search(r'OT_[A-Z]{4}_[APL]', f) for f in files):
+            return True
+    return False
+
+
+def not_found_message(path):
+    if looks_like_data(path):
+        return (f'To jest folder z DANYMI BDOT10k (pliki OT_*.xml): {path}\n'
+                'Importer potrzebuje REPOZYTORIUM znaków z GitHuba – folderu z plikiem layer_specs.py oraz podfolderami '
+                f'BDOT10k_QML i BDOT10k_SVG – albo pobranego stamtąd pliku ZIP (Code -> Download ZIP) – {REPO_URL}')
+    return (f'Nie znaleziono layer_specs.py + BDOT10k_QML w: {path}\n'
+            'Wskaż folder repozytorium BDOT10k_GML_SHP (lub nadrzędny) albo plik ZIP pobrany z GitHuba (Code -> Download ZIP),\n'
+            f'albo użyj opcji --pobierz.  Repozytorium: {REPO_URL}')
 
 
 def read_specs(path):
@@ -382,9 +460,20 @@ def read_specs(path):
 
 def convert_repo(folder, only=None):
     """-> (dane {SYMBOLS, KLASA: wpis...}, raport [linie], statystyki)."""
+    if os.path.isfile(folder) and zipfile.is_zipfile(folder):
+        tmp = tempfile.mkdtemp(prefix='gugik_zip_')
+        try:
+            with zipfile.ZipFile(folder) as zf:                       # tylko potrzebne pliki; zipfile czyści ścieżki typu ../
+                for name in zf.namelist():
+                    low = name.replace('\\', '/')
+                    if low.endswith('/layer_specs.py') or low == 'layer_specs.py' or '/BDOT10k_QML/' in low or '/BDOT10k_SVG/' in low:
+                        zf.extract(name, tmp)
+            return convert_repo(tmp, only)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
     repo = find_repo(folder)
     if repo is None:
-        raise FileNotFoundError('Nie znaleziono layer_specs.py + BDOT10k_QML w: ' + folder)
+        raise FileNotFoundError(not_found_message(folder))
     specs = read_specs(os.path.join(repo, 'layer_specs.py'))
     conv = Converter(os.path.join(repo, 'BDOT10k_SVG'))
     data, report = {}, []
@@ -483,19 +572,46 @@ def write_json(path, data):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='Konwersja znaków punktowych GUGiK do symbols_gugik.json (lokalnie, tylko odczyt).')
-    ap.add_argument('repo', help='folder repozytorium BDOT10k_GML_SHP (z layer_specs.py, BDOT10k_QML, BDOT10k_SVG)')
+    ap = argparse.ArgumentParser(
+        description='Konwersja znaków punktowych GUGiK do symbols_gugik.json (tylko odczyt źródła; sieć tylko z --pobierz). '
+                    f'Repozytorium: {REPO_URL}')
+    ap.add_argument('repo', nargs='?', help='folder repozytorium BDOT10k_GML_SHP (z layer_specs.py, BDOT10k_QML, BDOT10k_SVG) '
+                                            'albo pobrany plik ZIP')
+    ap.add_argument('--pobierz', nargs='?', const='GITHUB', metavar='URL',
+                    help='pobierz repozytorium z GitHuba (albo z podanego adresu ZIP) zamiast wskazywać lokalną kopię; '
+                         'jedyna opcja używająca internetu')
     ap.add_argument('--out', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'symbols_gugik.json'))
     ap.add_argument('--klasy', help='tylko wskazane klasy, np. OIPR_P,OIKM_P')
+    ap.add_argument('--raport', metavar='PLIK', help='zapisz też raport do pliku UTF-8 (omija problemy z kodowaniem konsoli)')
     args = ap.parse_args(argv)
+    if bool(args.repo) == bool(args.pobierz):
+        ap.error(f'podaj ALBO lokalny folder/ZIP repozytorium, ALBO --pobierz (repozytorium: {REPO_URL})')
     only = {c.strip().upper() for c in args.klasy.split(',')} if args.klasy else None
+    tmp = None
     try:
-        data, report, stats = convert_repo(args.repo, only)
+        source = args.repo
+        if args.pobierz:
+            tmp = tempfile.mkdtemp(prefix='gugik_dl_')
+            urls = ZIP_URLS if args.pobierz == 'GITHUB' else (args.pobierz,)
+            print('Pobieranie repozytorium (jednorazowo, wymaga internetu)…', file=sys.stderr)
+            used, size = download_zip(urls, os.path.join(tmp, 'repo.zip'))
+            print(f'Pobrano {used}  ({size / 1048576:.1f} MB)', file=sys.stderr)
+            source = os.path.join(tmp, 'repo.zip')
+        data, report, stats = convert_repo(source, only)
+    except DownloadError as e:
+        print('Błąd:', e, file=sys.stderr)
+        return 3
     except (FileNotFoundError, ValueError, OSError) as e:
         print('Błąd:', e, file=sys.stderr)
         return 2
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     for line in report:
         print(line)
+    if args.raport:
+        with open(args.raport, 'w', encoding='utf-8') as fh:
+            fh.write('\n'.join(report) + '\n')
     if not stats['classes']:
         print('Nic nie przekonwertowano – plik nie został zapisany.', file=sys.stderr)
         return 1

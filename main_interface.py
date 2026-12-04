@@ -810,12 +810,22 @@ class BDOTViewer(tk.Tk):
 # ===========================================================================
 # Tryb bez okna (CLI)
 # ===========================================================================
+def emit(lines, path=None):
+    """Wypisuje linie na ekran i (opcjonalnie) zapisuje je w pliku UTF-8 – bez problemów z kodowaniem konsoli."""
+    text = '\n'.join(lines)
+    print(text)
+    if path:
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(text + '\n')
+        print(f'(zapisano także do {path})', file=sys.stderr)
+
+
 def run_cli(args):
     parser = BdotParser(args.dane, axis_order=args.osie, only_current=not args.wszystkie_wersje)
     if args.lista:
-        print('Klasy obiektów:', ', '.join(parser.class_codes()))
-        for name, kind, x, y in parser.places():
-            print(f'  {name:<36} {kind:<24} {x:12.1f} {y:12.1f}')
+        lines = ['Klasy obiektów: ' + ', '.join(parser.class_codes())]
+        lines += [f'  {name:<36} {kind:<24} {x:12.1f} {y:12.1f}' for name, kind, x, y in parser.places()]
+        emit(lines, args.wynik)
         return 0
     bbox = None
     if args.miejscowosc and not args.caly_obszar:
@@ -841,10 +851,10 @@ def run_cli(args):
     overlay = GUGIK_PATH if os.path.isfile(GUGIK_PATH) and not args.bez_znakow_gugik else None
     styles = StyleBook.load(STYLES_PATH, overlay)
     if args.diagnostyka:
-        print(f'styles.json:        {"OK" if not styles.error else "BŁĄD: " + styles.error}')
-        print(f'symbols_gugik.json: {"jest (" + str(len(styles.overlaid)) + " klas, " + str(len(styles.symbols)) + " znaków)" if overlay else "BRAK obok programu: " + GUGIK_PATH}')
-        print()
-        print('\n'.join(describe_point_styles(grid, layers, styles)))
+        lines = [f'styles.json:        {"OK" if not styles.error else "BŁĄD: " + styles.error}',
+                 f'symbols_gugik.json: {"jest (" + str(len(styles.overlaid)) + " klas, " + str(len(styles.symbols)) + " znaków)" if overlay else "BRAK obok programu: " + GUGIK_PATH}',
+                 '']
+        emit(lines + describe_point_styles(grid, layers, styles), args.wynik)
         return 0
     if not args.svg:
         return 0
@@ -873,6 +883,7 @@ def main(argv=None):
     ap.add_argument('--wszystkie-wersje', action='store_true', help='nie pomijaj obiektów historycznych')
     ap.add_argument('--bez-znakow-gugik', action='store_true', help='dla --svg: ignoruj symbols_gugik.json')
     ap.add_argument('--diagnostyka', action='store_true', help='pokaż, jaki styl dostaje każda klasa punktowa i dlaczego (bez okna)')
+    ap.add_argument('--wynik', metavar='PLIK', help='dla --lista / --diagnostyka: zapisz wynik także do pliku UTF-8')
     ap.add_argument('--lista', action='store_true', help='wypisz klasy i miejscowości (bez okna)')
     ap.add_argument('--svg', metavar='PLIK', help='zapisz mapę do pliku SVG (bez okna)')
     ap.add_argument('--skala', type=float, help='mianownik skali dla --svg (np. 5000)')
