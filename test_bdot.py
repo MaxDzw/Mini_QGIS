@@ -14,7 +14,14 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 import geometry as geo
+import contextlib
+import hashlib
+import io
+import json
+
+import import_gugik_symbols as gugik
 import measure
+import svg_symbols as svgs
 from models import SpatialGrid
 from parser import BdotParser, GmlReader
 from renderer import MapRenderer
@@ -214,6 +221,9 @@ class DataTests(unittest.TestCase):
         self.assertGreaterEqual(p.stats['outside_skipped'], 2)
         self.assertEqual(p.place_bbox('Testowo', 100), (E0 + 400, N0 + 400, E0 + 600, N0 + 600))
         self.assertIsNone(p.place_bbox('Nie ma', 100))
+        self.assertEqual(p.place_bbox('testowo', 100), p.place_bbox('Testowo', 100))        # bez rozróżniania wielkości liter
+        self.assertEqual([x[0] for x in p.find_places('owo')], ['Dalekowo', 'Testowo'])    # podpowiedzi po fragmencie
+        self.assertIsNone(p.place_bbox('owo', 100))                                        # fragment NIE wybiera obszaru
         zp = os.path.join(self.tmp, 'paczka.zip')
         with zipfile.ZipFile(zp, 'w') as z:
             for fn in os.listdir(self.data):
@@ -350,6 +360,262 @@ class RenderTests(unittest.TestCase):
         self.layers['SKDR_L'].width = 1
         thin = max(float(m) for m in re.findall(r'stroke="#ffffff" stroke-width="([\d.]+)"', self.draw(v)[0]))
         self.assertAlmostEqual(thick / thin, 3, places=3)                                # kontrolka grubości działa
+
+    def test_custom_symbols_from_json(self):
+        data = dict(self.styles.data)
+        data['SYMBOLS'] = {'testsym': [
+            {'type': 'polygon', 'pts': [[-1, -1], [1, -1], [0, 1]], 'fill': '$color', 'outline': 'black'},
+            {'type': 'circle', 'c': [0, 0], 'r': 0.5, 'fill': '#123456', 'outline': ''},
+            {'type': 'line', 'pts': [[0, 0], [0, 2]], 'color': '#abcdef', 'width': 3},
+            {'type': 'polygon', 'pts': [[0, 0]]},                   # uszkodzone prymitywy są pomijane
+            {'nope': 1},
+            {'type': 'circle', 'c': [0], 'r': 'x'},
+        ]}
+        data['OIPR_P'] = {**data['OIPR_P'], 'rules': {'pomnik': {'shape': 'testsym', 'color': '#ff4444', 'size_mm': 4}}}
+        styles = StyleBook(data)
+        v = self.village_view()
+        svg, _ = self.draw(v, styles)
+        self.assertRegex(svg, r'<polygon[^>]*fill="#ff4444"')                         # $color = kolor reguły
+        self.assertIn('<ellipse', svg)
+        self.assertIn('fill="#123456"', svg)
+        line = re.search(r'<polyline points="([\d.,\- ]+)"[^>]*stroke="#abcdef"', svg)
+        y0, y1 = (float(p.split(',')[1]) for p in line.group(1).split())
+        self.assertLess(y1, y0)                                                        # oś y symbolu skierowana w górę
+        self.layers['OIPR_P'].user_color = '#00ff00'                                   # kolor z panelu warstw nadpisuje $color
+        try:
+            self.assertRegex(self.draw(v, styles)[0], r'<polygon[^>]*fill="#00ff00"')
+        finally:
+            self.layers['OIPR_P'].user_color = None
+        data['OIPR_P']['rules']['pomnik']['shape'] = 'nie_ma_takiego'                  # nieznana nazwa -> zwykłe koło
+        self.assertIn('<ellipse', self.draw(v, StyleBook(data))[0])
+        self.assertEqual(StyleBook({'SYMBOLS': 'zle'}).symbols, {})                    # błędny typ nie psuje stylu
+
+
+# ===========================================================================
+# Znaki z SVG i import GUGiK (na sztucznym, minimalnym „repozytorium” w katalogu tymczasowym)
+# ===========================================================================
+SVGNS = 'xmlns="http://www.w3.org/2000/svg"'
+
+
+def _mk(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(text)
+
+
+def _opt(**kw):
+    return '<Option type="Map">' + ''.join(f'<Option name="{k}" value="{v}" type="QString"/>' for k, v in kw.items()) + '</Option>'
+
+
+def _svg_layer(name, size, color, **kw):
+    return f'<layer class="SvgMarker" pass="0" enabled="1">{_opt(name=name, size=size, size_unit="MM", color=color, outline_color="0,0,0,255", **kw)}</layer>'
+
+
+def _marker(n, *layers):
+    return f'<symbol name="{n}" type="marker" alpha="1">' + ''.join(layers) + '</symbol>'
+
+
+def make_fake_repo(root):
+    r = os.path.join(root, 'BDOT10k_GML_SHP')
+    _mk(os.path.join(r, 'BDOT10k_SVG', 'kapliczka.svg'),
+        f'<svg {SVGNS} viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="9" fill="param(fill) #000000" stroke="param(outline) #000000"/>'
+        '<path d="M10 3 V0 M8.5 1.5 H11.5" stroke="#000" stroke-width="1" fill="none"/></svg>')
+    _mk(os.path.join(r, 'BDOT10k_SVG', 'pomnik.svg'),
+        f'<svg {SVGNS} viewBox="0 0 10 10"><path d="M1 9 A4 4 0 0 1 9 9 Z" fill="param(fill) #ff0000"/></svg>')
+    _mk(os.path.join(r, 'BDOT10k_SVG', 'studnia.svg'),
+        f'<svg {SVGNS} viewBox="0 0 10 10"><path fill="param(fill) #0000ff" d="M0 0H10V10H0Z M3 3V7H7V3Z"/></svg>')
+    cat = ('<qgis hasScaleBasedVisibilityFlag="1" minScale="100000" maxScale="0"><renderer-v2 type="categorizedSymbol" attr="rodzaj"><categories>'
+           '<category value="kapliczka" symbol="0" render="true"/><category value="pomnik" symbol="1" render="true"/>'
+           '<category value="krzyz" symbol="2" render="false"/><category value="" symbol="3" render="true"/>'
+           '<category value="" symbol="4" render="true"><Option type="List"><Option value="studnia"/><Option value="zdroj"/></Option></category>'
+           '</categories><symbols>' + _marker('0', _svg_layer('kapliczka.svg', 5, '232,176,74,255'))
+           + _marker('1', _svg_layer('pomnik.svg', 4, '255,40,40,255,rgb:1,0.1,0.1,1'))
+           + _marker('2', _svg_layer('pomnik.svg', 1, '0,0,0,255'))
+           + _marker('3', '<layer class="SimpleMarker" pass="0" enabled="1">' + _opt(name='circle', size='2', size_unit='MM', color='200,0,200,255', outline_color='0,0,0,255', outline_width='0.2') + '</layer>')
+           + _marker('4', _svg_layer('studnia.svg', 3, '10,10,200,255')) + '</symbols></renderer-v2></qgis>')
+    nodef = ('<qgis><renderer-v2 type="categorizedSymbol" attr="rodzaj"><categories><category value="a" symbol="0" render="true"/></categories><symbols>'
+             + _marker('0', '<layer class="SimpleMarker" pass="0" enabled="1">' + _opt(name='triangle', size='3', size_unit='MM', color='10,200,10,255', outline_color='0,0,0,255') + '</layer>')
+             + '</symbols></renderer-v2></qgis>')
+    expr = ('<qgis><renderer-v2 type="categorizedSymbol" attr="if(&quot;a&quot; = 1, 1, 2)"><categories><category value="1" symbol="0" render="true"/></categories>'
+            '<symbols>' + _marker('0', '<layer class="SimpleMarker" pass="0" enabled="1">' + _opt(name='circle', size='2') + '</layer>') + '</symbols></renderer-v2></qgis>')
+    for name, text in (('oipr', cat), ('oizz', nodef), ('oiyy', expr), ('adms', '<qgis><renderer-v2 type="singleSymbol"><symbols/></renderer-v2></qgis>')):
+        _mk(os.path.join(r, 'BDOT10k_QML', name + '.qml'), text)
+    _mk(os.path.join(r, 'layer_specs.py'), "LAYER_SPECS = (\n"
+        "  {'name': 'a', 'source': 'OT_OIPR_P', 'style': 'oipr.qml', 'xml_filter_current': 'koniecWersjiObiektu is null'},\n"
+        "  {'name': 'e', 'source': 'OT_OIPR_P', 'style': 'oipr.qml', 'target': 'labels'},\n"
+        "  {'name': 'b', 'source': 'OT_OIZZ_P', 'style': 'oizz.qml'},\n"
+        "  {'name': 'c', 'source': 'OT_OIYY_P', 'style': 'oiyy.qml'},\n"
+        "  {'name': 'd1', 'source': 'OT_ADMS_P', 'style': 'adms.qml', 'filter': 'x'},\n"
+        "  {'name': 'd2', 'source': 'OT_ADMS_P', 'style': 'adms.qml'},\n"
+        "  {'name': 'l', 'source': 'OT_SKDR_L', 'style': 'oipr.qml'},\n)\n")
+    return r
+
+
+def snapshot(root):
+    out = {}
+    for d, _, files in os.walk(root):
+        for f in files:
+            p = os.path.join(d, f)
+            with open(p, 'rb') as fh:
+                out[p] = hashlib.sha1(fh.read()).hexdigest()
+    return out
+
+
+class SvgSymbolTests(unittest.TestCase):
+    def test_arcs_are_exact(self):
+        # (argumenty łuku, poprawny środek) – dla każdej kombinacji flag środek wynika ze specyfikacji SVG
+        for args, c in (((10, 0, 10, 10, 0, 0, 1, 0, 10), (0, 0)), ((-10, 0, 10, 10, 0, 1, 1, 10, 0), (0, 0)),
+                        ((10, 0, 10, 10, 0, 0, 0, 0, 10), (10, 10))):
+            pts = svgs.arc_points(*args)
+            self.assertLess(max(abs(math.hypot(x - c[0], y - c[1]) - 10) for x, y in pts), 1e-9)
+            self.assertEqual(pts[-1], (args[7], args[8]))
+
+    def test_path_parsing(self):
+        a = svgs.parse_path('M 0 0 L 10 0 L 10 10 L 0 10 Z')
+        self.assertEqual(a, svgs.parse_path('m0 0 l10 0 l0 10 l-10 0 z'))
+        self.assertEqual(a, svgs.parse_path('M0,0 H10 V10 H0 z'))
+        self.assertEqual(svgs.parse_path('M0 0 10 0 10 10')[0][0], [(0, 0), (10, 0), (10, 10)])        # niejawne L po M
+        self.assertEqual(len(svgs.parse_path('M0 0 L5 0 L5 5 Z M20 20 L25 20 L25 25 Z')), 2)
+        self.assertEqual(svgs.parse_path('M0 0 L 10 garbage 5'), [])                                      # uszkodzone dane: bez wyjątku
+        self.assertEqual(svgs.parse_path(None), [])
+        circle = svgs.parse_path('M-5 0 a5 5 0 1 0 10 0 a5 5 0 1 0 -10 0 z')[0][0]
+        self.assertLess(max(abs(math.hypot(x, y) - 5) for x, y in circle), 1e-9)
+
+    def test_symbols(self):
+        one = lambda body, vb='0 0 10 10', **kw: svgs.svg_to_primitives(f'<svg {SVGNS} viewBox="{vb}">{body}</svg>', **kw)
+        p = one('<rect x="0" y="0" width="10" height="20" fill="#f00"/>', '0 0 10 20')[0]['pts']
+        self.assertEqual((min(q[0] for q in p), max(q[0] for q in p), min(q[1] for q in p), max(q[1] for q in p)), (-0.5, 0.5, -1.0, 1.0))
+        tl = one('<rect width="1" height="1"/>')[0]['pts']
+        self.assertEqual((min(q[0] for q in tl), max(q[1] for q in tl)), (-1.0, 1.0))                  # lewy górny róg SVG => (-1, +1): oś y w górę
+        donut = one('<path d="M0 0H10V10H0Z M3 3V7H7V3Z"/>')
+        self.assertEqual((len(donut), len(donut[0]['holes'])), (1, 1))
+        nested = one('<path d="M0 0H10V10H0Z M2 2V8H8V2Z M4 4V6H6V4Z"/>')                           # wyspa w dziurze = osobny wielokąt
+        self.assertEqual((len(nested), len(nested[0]['holes'])), (2, 1))
+        q = one('<circle cx="5" cy="5" r="5" fill="param(fill) #123456" stroke="param(outline) #654321" stroke-width="0.5"/>')[0]
+        self.assertEqual((q['fill'], q['outline']), ('$color', '#000000'))
+        self.assertAlmostEqual(q['width_u'], 0.1)
+        baked = one('<circle cx="5" cy="5" r="5" fill="param(fill) #123456"/>', fill_color='#ff8800', outline_color='#abcdef')[0]
+        self.assertEqual(baked['fill'], '#ff8800')
+        scaled = one('<g transform="scale(2)"><line x1="0" y1="0" x2="1" y2="0" stroke="#000" stroke-width="1"/></g>')[0]
+        self.assertAlmostEqual(scaled['width_u'], 0.4)                                                  # grubość skaluje się z transformacją
+        self.assertEqual(one('<rect width="5" height="5" fill="#f00" fill-opacity="0"/>'), [])
+
+
+class ImporterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='bdot_test_')
+        cls.repo = make_fake_repo(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_conversion_and_read_only(self):
+        before = snapshot(self.tmp)
+        data, report, stats = gugik.convert_repo(self.tmp)                               # rodzic folderu repozytorium też jest akceptowany
+        self.assertEqual(snapshot(self.tmp), before)                                     # repozytorium nietknięte
+        text = '\n'.join(report)
+        self.assertEqual(sorted(k for k in data if k not in ('_info', 'SYMBOLS')), ['OIPR_P', 'OIZZ_P'])
+        self.assertRegex(text, r'POMINIĘTO ADMS_P.*filtry')                              # kilka specyfikacji – odmowa zamiast zgadywania
+        self.assertRegex(text, r'POMINIĘTO OIYY_P.*wyrażenie')
+        self.assertIn('GPL-3.0', data['_info'])
+        oi = data['OIPR_P']
+        self.assertEqual((oi['attr'], oi['max_denominator']), ('rodzaj', 100000))
+        self.assertEqual(oi['rules']['kapliczka'], {'shape': 'kapliczka', 'color': '#e8b04a', 'size_mm': 5.0})
+        self.assertEqual(oi['rules']['pomnik']['color'], '#ff2828')                      # kolor z dopiskiem przestrzeni barw
+        self.assertEqual(oi['rules']['krzyz'], {'hide': True})
+        self.assertEqual(oi['rules']['studnia'], oi['rules']['zdroj'])                   # kategoria wielowartościowa
+        self.assertEqual(data['OIZZ_P']['default'], {'hide': True})                      # brak kategorii „pozostałe” => nie rysuj
+        sym = data['SYMBOLS']
+        self.assertTrue(any(p.get('fill') == '$color' for p in sym['kapliczka']))
+        self.assertTrue(sym['studnia'][0].get('holes'))
+        self.assertGreater(len(sym['pomnik'][0]['pts']), 10)                             # łuk spłaszczony do łamanej
+
+    def test_overlay_and_hide_semantics(self):
+        data, _, _ = gugik.convert_repo(self.repo)
+        out = os.path.join(self.tmp, 'symbols_test.json')
+        gugik.write_json(out, data)
+        with open(out, encoding='utf-8') as fh:
+            self.assertEqual(json.load(fh), data)                                        # zapis i odczyt bez strat
+        book = StyleBook.load(os.path.join(HERE, 'styles.json'), overlay=out)
+        self.assertIsNone(book.error)
+        self.assertEqual(book.overlaid, ['OIPR_P', 'OIZZ_P'])
+        self.assertIn('dom_z_krzyzem', book.symbols)                                     # własne znaki obok zaimportowanych
+        self.assertEqual(book.rule('OIPR_P', {'rodzaj': 'kapliczka'}, 'OI', 'point')['shape'], 'kapliczka')
+        self.assertTrue(book.rule('OIPR_P', {'rodzaj': 'krzyz'}, 'OI', 'point')['hide'])
+        self.assertEqual(book.rule('SKDR_L', {'klasaDrogi': 'S'}, 'SK', 'line')['fill'], '#ff5555')   # linie bez zmian
+        listed = book.rule('OIZZ_P', {'rodzaj': 'a'}, 'OI', 'point')
+        self.assertFalse(listed.get('hide'))                                             # „hide” z default nie może przecieknąć do reguły
+        self.assertEqual(listed['shape'], 'prosty_triangle')
+        self.assertTrue(book.rule('OIZZ_P', {'rodzaj': 'zzz'}, 'OI', 'point')['hide'])
+        self.assertTrue(book.rule('OIZZ_P', {}, 'OI', 'point')['hide'])
+        missing = StyleBook.load(os.path.join(HERE, 'styles.json'), overlay=os.path.join(self.tmp, 'nie_ma.json'))
+        self.assertTrue(missing.error)                                                   # brak nakładki nie jest fatalny
+        self.assertEqual(missing.rule('SKDR_L', {'klasaDrogi': 'S'}, 'SK', 'line')['fill'], '#ff5555')
+
+    def test_helpers_and_cli(self):
+        self.assertIsNone(gugik.qgis_color('1,2,3,0'))
+        self.assertEqual(gugik.qgis_color('#A0b0C0'), '#a0b0c0')
+        self.assertAlmostEqual(gugik.to_mm(10, 'MapUnit'), 1.0)                          # 10 m na mapie 1:10 000 = 1 mm
+        self.assertAlmostEqual(gugik.to_mm(72, 'Point'), 25.4)
+        out = os.path.join(self.tmp, 'cli.json')
+        none = os.path.join(self.tmp, 'none.json')
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gugik.main([self.tmp, '--out', out]), 0)
+            self.assertEqual(gugik.main([os.path.join(self.tmp, 'brak')]), 2)
+            self.assertEqual(gugik.main([self.tmp, '--klasy', 'ZZZZ_P', '--out', none]), 1)
+        self.assertTrue(os.path.getsize(out) > 300)
+        self.assertFalse(os.path.exists(none))
+
+    def test_style_diagnostics(self):
+        from models import Feature, LayerInfo
+        from styles import describe_point_styles
+        data, _, _ = gugik.convert_repo(self.repo)
+        out = os.path.join(self.tmp, 'diag.json')
+        gugik.write_json(out, data)
+        grid, layers = SpatialGrid(), {}
+        for i, (code, attrs) in enumerate([('OIPR_P', {'rodzaj': 'kapliczka'}), ('OIPR_P', {'rodzaj': 'krzyz'}), ('OIPR_P', {'rodzaj': 'KOD_999'}),
+                                           ('OIKM_P', {'rodzaj': 'x'})]):
+            grid.add_feature(Feature(i, code, 'OI', 'point', [(E0, N0)], (E0, N0, E0, N0), attrs))
+            layers.setdefault(code, LayerInfo(code, 'OI', 'point'))
+        base = StyleBook.load(os.path.join(HERE, 'styles.json'))
+        text = '\n'.join(describe_point_styles(grid, layers, base))
+        self.assertIn('OIKM_P  (1 obiektów)  styl: ogólny styl kategorii', text)             # klasa bez wpisu => kropka
+        self.assertIn('zwykła kropka', text)
+        merged = StyleBook.load(os.path.join(HERE, 'styles.json'), overlay=out)
+        text = '\n'.join(describe_point_styles(grid, layers, merged))
+        self.assertIn('znak „kapliczka” z SYMBOLS', text)
+        self.assertIn('UKRYTY (hide)', text)
+        self.assertIn("rodzaj='KOD_999'", text)
+        self.assertIn('nie ma własnej reguły', text)                                         # wartość spoza kategorii QML
+        info = merged.explain('OIPR_P', {'rodzaj': 'kapliczka'}, 'OI', 'point')
+        self.assertEqual((info['source'], info['how']), ('GUGiK (symbols_gugik.json)', "reguła rodzaj='kapliczka'"))
+        self.assertEqual(describe_point_styles(grid, {}, merged), ['W wczytanych danych nie ma klas punktowych (…_P).'])
+
+    def test_symbol_rendering_holes_and_scaling_stroke(self):
+        sym = {'ring': [{'type': 'polygon', 'pts': [[-1, -1], [1, -1], [1, 1], [-1, 1]], 'holes': [[[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]]],
+                         'fill': '$color', 'outline': '#112233', 'width_u': 0.2}]}
+        data = dict(StyleBook.load(os.path.join(HERE, 'styles.json')).data)
+        data['SYMBOLS'] = sym
+        data['OIPR_P'] = {'default': {'shape': 'ring', 'color': '#ff0000', 'size_mm': 6}}
+        from models import Feature, LayerInfo
+        grid, layers = SpatialGrid(), {'OIPR_P': LayerInfo('OIPR_P', 'OI', 'point')}
+        grid.add_feature(Feature(0, 'OIPR_P', 'OI', 'point', [(E0, N0)], (E0, N0, E0, N0), {}))
+
+        def widths(size_mm):
+            data['OIPR_P']['default']['size_mm'] = size_mm
+            v = View(400, 300, 96)
+            v.cx, v.cy = E0, N0
+            v.set_denominator(1000)
+            cv = SvgCanvas(v.w, v.h)
+            MapRenderer(cv, StyleBook(data)).render(grid, layers, v, False)
+            svg = cv.to_string()
+            self.assertRegex(svg, r'<polygon[^>]*fill="#ff0000"[^>]*stroke="none"')       # wypełnienie z mostkiem, bez obrysu
+            lines = re.findall(r'<polyline[^>]*stroke="#112233" stroke-width="([\d.]+)"', svg)
+            self.assertEqual(len(lines), 2)                                              # obrys zewnętrzny + obrys dziury
+            return float(lines[0])
+        self.assertAlmostEqual(widths(24) / widths(12), 2.0, places=2)                   # grubość skaluje się z rozmiarem znaku
 
 
 if __name__ == '__main__':

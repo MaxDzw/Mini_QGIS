@@ -12,8 +12,16 @@ Wszystkie klucze poza Z_ORDER i kluczami „wielkimi literami” to kody klas, n
     "label"            – {"attr": "nazwa", "size": 9, "color": "#000", "bold": false,
                           "max_denominator": 25000}
 Pola stylu: fill, outline, width_mm, dash, stipple, double, decoration, dec_spacing,
-            shape, color, size_mm  (patrz renderer.py).
-Klucze globalne: Z_ORDER (kategorie od spodu), CATEGORY_COLORS, CATEGORY_NAMES, NO_FILL_CATEGORIES.
+            shape, color, size_mm, hide  (patrz renderer.py). "hide": true – obiektów z tą regułą nie rysujemy.
+Klucze globalne: Z_ORDER (kategorie od spodu), CATEGORY_COLORS, CATEGORY_NAMES, NO_FILL_CATEGORIES, SYMBOLS.
+
+SYMBOLS – własne znaki punktowe rysowane z prymitywów; użycie: "shape": "nazwa_symbolu" w regule punktu.
+    "nazwa": [ {"type": "polygon", "pts": [[x, y], ...], "holes": [[[x, y], ...]], "fill": "$color", "outline": "black", "width": 1},
+               {"type": "line",    "pts": [[x, y], ...], "color": "black", "width": 2},
+               {"type": "circle",  "c": [x, y], "r": 0.5, "fill": "", "outline": "black", "width": 1} ]
+    Grubość: "width" w pikselach albo "width_u" w jednostkach znaku (skaluje się razem ze znakiem; min. 1 px).
+    Układ współrzędnych symbolu: (0, 0) = punkt obiektu, 1 = połowa rozmiaru znaku (size_mm), oś y skierowana W GÓRĘ.
+    "$color" = kolor reguły ("color") albo kolor wybrany w panelu warstw; "" = brak wypełnienia / obrysu.
 Brakujące klucze mają rozsądne wartości domyślne – stary styles.json działa bez zmian.
 """
 import json
@@ -36,21 +44,50 @@ class StyleBook:
     def __init__(self, data=None):
         self.data = data or {}
         self.error = None
+        self.overlaid = []                    # klasy nadpisane z pliku overlay
         self.z_order = list(self.data.get('Z_ORDER', []))
         self.category_colors = {**DEFAULT_CATEGORY_COLORS, **self.data.get('CATEGORY_COLORS', {})}
         self.category_names = {**DEFAULT_CATEGORY_NAMES, **self.data.get('CATEGORY_NAMES', {})}
         self.no_fill = tuple(self.data.get('NO_FILL_CATEGORIES', DEFAULT_NO_FILL))
+        self.symbols = self.data.get('SYMBOLS') if isinstance(self.data.get('SYMBOLS'), dict) else {}
         self._rules = {}
 
-    @classmethod
-    def load(cls, path):
-        """Wczytuje JSON; przy błędzie zwraca pusty zestaw z uzupełnionym polem `error`."""
+    @staticmethod
+    def _read(path):
         try:
             with open(path, 'r', encoding='utf-8') as fh:
-                book = cls(json.load(fh))
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                raise ValueError('oczekiwano obiektu JSON')
+            return data, None
         except (OSError, ValueError) as e:
-            book = cls({})
-            book.error = f'{path}: {e}'
+            return None, f'{path}: {e}'
+
+    @classmethod
+    def load(cls, path, overlay=None):
+        """Wczytuje styles.json; przy błędzie zwraca pusty zestaw z uzupełnionym polem `error`.
+
+        overlay – opcjonalny plik w tym samym formacie (np. symbols_gugik.json z import_gugik_symbols.py):
+        jego SYMBOLS są DODAWANE do bazowych, a wpisy klas zastępują wpisy z pliku bazowego.
+        Pozostałe klasy i ustawienia globalne zostają z pliku bazowego."""
+        data, err = cls._read(path)
+        errors = [err] if err else []
+        data = data or {}
+        overlaid = []
+        if overlay:
+            extra, err = cls._read(overlay)
+            if err:
+                errors.append(err)
+            else:
+                symbols = {**(data.get('SYMBOLS') or {}), **(extra.get('SYMBOLS') or {})}
+                for key, val in extra.items():
+                    if key != 'SYMBOLS' and not key.startswith('_'):
+                        data[key] = val
+                        overlaid.append(key)
+                data['SYMBOLS'] = symbols
+        book = cls(data)
+        book.error = '\n'.join(errors) or None
+        book.overlaid = sorted(overlaid)
         return book
 
     # ---- kolejność ----------------------------------------------------------
@@ -103,7 +140,10 @@ class StyleBook:
                 r = self._generic(category, kind)
             else:
                 r = dict(entry.get('default', {}))
-                r.update(entry.get('rules', {}).get(val, {}))
+                matched = entry.get('rules', {}).get(val)
+                if matched is not None:
+                    r.pop('hide', None)                  # „hide” z domyślnego stylu nie może ukryć obiektu z własną regułą
+                    r.update(matched)
             if kind == 'polygon' and category in self.no_fill and 'fill' not in r:
                 r['fill'] = ''
             if r.get('dash'):
@@ -112,6 +152,34 @@ class StyleBook:
                 r.pop('dash', None)
             self._rules[key] = r
         return r
+
+    def explain(self, code, attrs, category, kind):
+        """Skąd pochodzi styl obiektu: {'source', 'how', 'rule', 'draws'} – do diagnostyki („dlaczego kropka?”)."""
+        entry = self.data.get(code)
+        entry = entry if isinstance(entry, dict) else None
+        if entry is None:
+            source, how = 'ogólny styl kategorii (klasa nie ma wpisu w stylach)', 'brak wpisu klasy'
+        else:
+            source = 'GUGiK (symbols_gugik.json)' if code in self.overlaid else 'styles.json'
+            ak = entry.get('attr')
+            val = attrs.get(ak) if ak else None
+            if ak and val in entry.get('rules', {}):
+                how = f'reguła {ak}={val!r}'
+            elif ak:
+                how = f'styl domyślny: wartość {ak}={val!r} nie ma własnej reguły'
+            else:
+                how = 'jeden styl dla całej klasy'
+        rule = self.rule(code, attrs, category, kind)
+        shape = rule.get('shape', 'circle')
+        if rule.get('hide'):
+            draws = 'UKRYTY (hide)'
+        elif kind != 'point':
+            draws = 'linia/wielokąt wg stylu'
+        elif shape in self.symbols:
+            draws = f'znak „{shape}” z SYMBOLS'
+        else:
+            draws = f'kształt wbudowany „{shape}”' + (' (zwykła kropka)' if shape == 'circle' else '')
+        return {'source': source, 'how': how, 'rule': rule, 'draws': draws}
 
     def preview_color(self, code, category, kind):
         """Kolor pokazywany na przycisku warstwy w panelu."""
@@ -135,3 +203,29 @@ class StyleBook:
         spec = {'size': 9, 'color': '#000000', 'bold': False}
         spec.update(lab)
         return spec
+
+
+def describe_point_styles(grid, layers, styles, dpi=96.0, max_values=12):
+    """Raport tekstowy: dla każdej klasy punktowej – skąd styl i jakie wartości atrybutu dostają jaki znak."""
+    lines = []
+    point_layers = sorted(c for c, l in layers.items() if l.kind == 'point')
+    if not point_layers:
+        return ['W wczytanych danych nie ma klas punktowych (…_P).']
+    for code in point_layers:
+        feats = [f for f in grid.features.values() if f.layer == code]
+        entry = styles.data.get(code)
+        entry = entry if isinstance(entry, dict) else None
+        ak = entry.get('attr') if entry else None
+        info = styles.explain(code, feats[0].attrs, feats[0].category, 'point')
+        lines.append(f'{code}  ({len(feats)} obiektów)  styl: {info["source"]}' + (f'; atrybut reguł: {ak}' if ak else ''))
+        groups = {}
+        for f in feats:
+            groups.setdefault(f.attrs.get(ak) if ak else None, []).append(f)
+        for val, fl in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:max_values]:
+            e = styles.explain(code, fl[0].attrs, fl[0].category, 'point')
+            size = e['rule'].get('size_mm', 1.6)
+            label = f'{ak}={val!r}' if ak else '(wszystkie)'
+            lines.append(f'    {label:<34} x{len(fl):<5} -> {e["draws"]}, {size:g} mm = {size * dpi / 25.4:.0f} px   [{e["how"]}]')
+        if len(groups) > max_values:
+            lines.append(f'    … oraz {len(groups) - max_values} innych wartości')
+    return lines

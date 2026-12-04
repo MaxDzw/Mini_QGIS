@@ -92,7 +92,10 @@ class MapRenderer:
 
     def _draw_feature(self, f, layer, v, tol, rect):
         if f.kind == 'point':
-            self._draw_points(f, layer, self.styles.rule(f.layer, f.attrs, f.category, f.kind), v)
+            rule = self.styles.rule(f.layer, f.attrs, f.category, f.kind)
+            if rule.get('hide'):
+                return
+            self._draw_points(f, layer, rule, v)
             self.drawn_count += 1
             return
         sx0, sy0, sx1, sy1 = self._screen_bbox(f.bbox, v)
@@ -101,6 +104,8 @@ class MapRenderer:
             self.skipped_count += 1
             return
         rule = self.styles.rule(f.layer, f.attrs, f.category, f.kind)
+        if rule.get('hide'):
+            return
         clip = sx0 < rect[0] or sy0 < rect[1] or sx1 > rect[2] or sy1 > rect[3]
         if f.kind == 'polygon':
             self._draw_polygon(f, layer, rule, v, tol, clip, rect, min(fw, fh))
@@ -213,7 +218,10 @@ class MapRenderer:
             sx, sy = v.to_screen(x, y)
             if sx < -r or sy < -r or sx > v.w + r or sy > v.h + r:
                 continue
-            if shape == 'cross':
+            symbol = self.styles.symbols.get(shape)
+            if symbol:
+                self._draw_symbol(symbol, sx, sy, r, color)
+            elif shape == 'cross':
                 cv.create_line([sx, sy - r, sx, sy + r], fill=color, width=2, tags='map')
                 cv.create_line([sx - r * 0.6, sy - r * 0.2, sx + r * 0.6, sy - r * 0.2], fill=color, width=2, tags='map')
             elif shape == 'triangle':
@@ -225,6 +233,60 @@ class MapRenderer:
                 cv.create_oval([sx - r, sy - r * 1.5, sx + r, sy + r * 0.5], fill=color, outline='darkgreen', tags='map')
             else:
                 cv.create_oval([sx - r, sy - r, sx + r, sy + r], fill=color, outline='black', tags='map')
+
+    def _draw_symbol(self, spec, sx, sy, r, color):
+        """Znak punktowy zdefiniowany w styles.json (SYMBOLS) – patrz opis formatu w styles.py.
+        Uszkodzone prymitywy są pomijane, reszta znaku jest rysowana."""
+        cv = self.canvas
+
+        def pt(p):
+            return sx + float(p[0]) * r, sy - float(p[1]) * r            # oś y symbolu skierowana w górę
+
+        def col(c, default):
+            if c is None:
+                return default
+            return color if c == '$color' else c
+
+        def width(prim):
+            if 'width_u' in prim:                                           # grubość w jednostkach znaku (skaluje się ze znakiem)
+                return max(1.0, float(prim['width_u']) * r)
+            return float(prim.get('width', 1))
+
+        for prim in spec:
+            try:
+                kind = prim['type']
+                w = width(prim)
+                if kind == 'polygon':
+                    pts = [pt(p) for p in prim['pts']]
+                    if len(pts) < 3:
+                        continue
+                    fill = col(prim.get('fill'), color)
+                    outline = col(prim.get('outline'), 'black')
+                    holes = [[pt(p) for p in h] for h in prim.get('holes', ()) if len(h) >= 3]
+                    if not holes:
+                        cv.create_polygon(self._flat(pts), fill=fill, outline=outline, width=w, tags='map')
+                        continue
+                    if fill:                                                # dziury: mostki, jak w wielokątach mapy
+                        try:
+                            merged = geo.bridge_holes(pts, holes)
+                        except (ValueError, IndexError, ZeroDivisionError):
+                            merged = pts
+                        cv.create_polygon(self._flat(merged), fill=fill, outline='', tags='map')
+                    if outline:
+                        for ring in [pts] + holes:
+                            cv.create_line(self._flat(ring + [ring[0]]), fill=outline, width=w, tags='map')
+                elif kind == 'line':
+                    pts = [pt(p) for p in prim['pts']]
+                    if len(pts) >= 2:
+                        cv.create_line(self._flat(pts), fill=col(prim.get('color'), color), width=w,
+                                       capstyle='round', joinstyle='round', tags='map')
+                elif kind == 'circle':
+                    cx, cy = pt(prim['c'])
+                    rr = float(prim['r']) * r
+                    cv.create_oval([cx - rr, cy - rr, cx + rr, cy + rr], fill=col(prim.get('fill'), color),
+                                   outline=col(prim.get('outline'), 'black'), width=w, tags='map')
+            except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+                continue
 
     # ------------------------------------------------------------------
     # Etykiety

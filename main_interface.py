@@ -10,6 +10,10 @@ Uruchomienie:
     python main_interface.py DANE --lista                     klasy i miejscowości (bez okna)
     python main_interface.py DANE --miejscowosc N --svg mapa.svg --skala 5000   eksport bez okna
 
+Znaki GUGiK (opcjonalnie): jeśli obok programu leży symbols_gugik.json (wygenerowany przez
+import_gugik_symbols.py z lokalnej kopii repozytorium), klasy punktowe dostają oficjalne znaki; pole
+„Znaki GUGiK” na pasku narzędzi przełącza je z powrotem na styl z styles.json.
+
 Narzędzia: Przesuń (lub środkowy przycisk myszy), Powiększ (ramka / klik; prawy = oddal),
 Identyfikuj, Odległość, Powierzchnia. Kółko myszy – zoom pod kursorem. Klawisze (na mapie):
 + / − zoom, Home cała mapa, Alt+← / Alt+→ historia widoku, Esc czyści zaznaczenie i pomiar.
@@ -27,13 +31,14 @@ import measure
 from models import SpatialGrid
 from parser import BdotParser
 from renderer import MEASURE_COLOR, MapRenderer
-from styles import StyleBook
+from styles import StyleBook, describe_point_styles
 from svg_canvas import SvgCanvas
 from view import View
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 STYLES_PATH = os.path.join(SCRIPT_DIR, 'styles.json')
 SETTINGS_PATH = os.path.join(SCRIPT_DIR, 'ustawienia.json')
+GUGIK_PATH = os.path.join(SCRIPT_DIR, 'symbols_gugik.json')
 DEFAULT_RADIUS = 1500
 BACKGROUND = '#f5f5f5'
 TOOLS = (('pan', 'Przesuń'), ('zoom', 'Powiększ'), ('identify', 'Identyfikuj'),
@@ -165,9 +170,9 @@ class BDOTViewer(tk.Tk):
         self.title('BDOT10k GIS Viewer')
         self.geometry('1400x860')
         self.settings = load_settings()
-        self.styles = StyleBook.load(STYLES_PATH)
-        if self.styles.error:
-            messagebox.showwarning('styles.json', f'Nie można wczytać stylu – użyję domyślnego.\n{self.styles.error}')
+        self.has_gugik = os.path.isfile(GUGIK_PATH)
+        self.v_gugik = tk.BooleanVar(value=bool(self.settings.get('gugik', True)))
+        self.styles = self._load_styles()
 
         self.view = View()
         self.grid_index = SpatialGrid()
@@ -195,6 +200,22 @@ class BDOTViewer(tk.Tk):
         self.protocol('WM_DELETE_WINDOW', self.on_close)
         if source:
             self.after(250, lambda: self.open_source(source, place=place, radius=radius, whole=whole))
+
+    def _load_styles(self):
+        overlay = GUGIK_PATH if self.has_gugik and self.v_gugik.get() else None
+        styles = StyleBook.load(STYLES_PATH, overlay)
+        if styles.error:
+            messagebox.showwarning('Style', f'Nie można wczytać części stylu – użyję domyślnych wartości.\n{styles.error}')
+        return styles
+
+    def on_gugik_toggled(self):
+        self.styles = self._load_styles()
+        self.renderer.styles = self.styles
+        if len(self.grid_index):
+            self.build_layers_ui()
+        self.settings['gugik'] = bool(self.v_gugik.get())
+        save_settings(self.settings)
+        self.schedule_draw()
 
     # ------------------------------------------------------------------
     # Budowa interfejsu
@@ -228,6 +249,9 @@ class BDOTViewer(tk.Tk):
         entry.bind('<Return>', self.on_scale_entered)
         self.v_labels = tk.BooleanVar(value=True)
         tk.Checkbutton(tb, text='Etykiety', variable=self.v_labels, command=self.schedule_draw, bg=bar).pack(side=tk.LEFT, padx=8)
+        if self.has_gugik:
+            tk.Checkbutton(tb, text='Znaki GUGiK', variable=self.v_gugik, command=self.on_gugik_toggled,
+                           bg=bar).pack(side=tk.LEFT, padx=(0, 8))
         tk.Label(tb, text='Osie:', bg=bar).pack(side=tk.LEFT)
         cb = ttk.Combobox(tb, values=('auto', 'xy', 'yx'), textvariable=self.v_axis, width=5, state='readonly')
         cb.pack(side=tk.LEFT, padx=(2, 8))
@@ -739,6 +763,8 @@ class BDOTViewer(tk.Tk):
             rows.append(('[długość]', measure.format_length(f.length())))
         else:
             rows.append(('[X, Y]', f'{f.parts[0][1]:.2f}, {f.parts[0][0]:.2f}'))
+        why = self.styles.explain(f.layer, f.attrs, f.category, f.kind)
+        rows.append(('[styl]', f'{why["draws"]}; {why["source"]}; {why["how"]}'))
         for k, v in rows:
             self.tree.insert('', 'end', values=(k, v))
         self.redraw_overlays()
@@ -796,13 +822,32 @@ def run_cli(args):
         bbox = parser.place_bbox(args.miejscowosc, args.promien)
         if bbox is None:
             print(f'Nie znaleziono miejscowości: {args.miejscowosc}', file=sys.stderr)
+            similar = parser.find_places(args.miejscowosc)
+            if similar:
+                print('Czy chodziło o: ' + ', '.join(f'{n} ({k})' if k else n for n, k, _, _ in similar[:10]), file=sys.stderr)
+            else:
+                names = [p[0] for p in parser.places()]
+                if names:
+                    print('Przykładowe miejscowości w tych danych: ' + ', '.join(names[:10]) + (' …' if len(names) > 10 else ''), file=sys.stderr)
+                else:
+                    print('W tych danych nie ma pliku OT_ADMS_P z miejscowościami – pomiń --miejscowosc.', file=sys.stderr)
+            print(f'Pełna lista:  python main_interface.py "{args.dane}" --lista   (nazwy ze spacjami podawaj w cudzysłowie)', file=sys.stderr)
             return 2
     grid, layers = SpatialGrid(), {}
     n = parser.load(grid, layers, bbox, progress=lambda t, f: print(f'  {t}', file=sys.stderr))
     if n == 0:
         print('Brak obiektów w wybranym obszarze.', file=sys.stderr)
         return 2
-    styles = StyleBook.load(STYLES_PATH)
+    overlay = GUGIK_PATH if os.path.isfile(GUGIK_PATH) and not args.bez_znakow_gugik else None
+    styles = StyleBook.load(STYLES_PATH, overlay)
+    if args.diagnostyka:
+        print(f'styles.json:        {"OK" if not styles.error else "BŁĄD: " + styles.error}')
+        print(f'symbols_gugik.json: {"jest (" + str(len(styles.overlaid)) + " klas, " + str(len(styles.symbols)) + " znaków)" if overlay else "BRAK obok programu: " + GUGIK_PATH}')
+        print()
+        print('\n'.join(describe_point_styles(grid, layers, styles)))
+        return 0
+    if not args.svg:
+        return 0
     w, h = (int(s) for s in args.rozmiar.lower().split('x'))
     view = View(w, h, 96.0)
     view.fit(bbox if bbox else grid.global_bbox())
@@ -826,12 +871,14 @@ def main(argv=None):
     ap.add_argument('--caly-obszar', action='store_true', help='wczytaj cały zbiór danych')
     ap.add_argument('--osie', choices=('auto', 'xy', 'yx'), default='auto', help='kolejność osi współrzędnych')
     ap.add_argument('--wszystkie-wersje', action='store_true', help='nie pomijaj obiektów historycznych')
+    ap.add_argument('--bez-znakow-gugik', action='store_true', help='dla --svg: ignoruj symbols_gugik.json')
+    ap.add_argument('--diagnostyka', action='store_true', help='pokaż, jaki styl dostaje każda klasa punktowa i dlaczego (bez okna)')
     ap.add_argument('--lista', action='store_true', help='wypisz klasy i miejscowości (bez okna)')
     ap.add_argument('--svg', metavar='PLIK', help='zapisz mapę do pliku SVG (bez okna)')
     ap.add_argument('--skala', type=float, help='mianownik skali dla --svg (np. 5000)')
     ap.add_argument('--rozmiar', default='1600x1100', help='rozmiar rysunku SVG w pikselach, np. 1600x1100')
     args = ap.parse_args(argv)
-    if args.lista or args.svg:
+    if args.lista or args.svg or args.diagnostyka:
         if not args.dane:
             ap.error('podaj folder lub plik ZIP z danymi')
         return run_cli(args)

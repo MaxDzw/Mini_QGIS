@@ -358,10 +358,21 @@ class BdotParser:
         out.sort(key=lambda p: p[0].casefold())
         return out
 
+    def find_places(self, query):
+        """Miejscowości pasujące do zapytania: dokładna nazwa, a gdy brak – bez rozróżniania wielkości liter,
+        a gdy i tak brak – nazwy zawierające podany fragment."""
+        q = query.strip().casefold()
+        places = self.places()
+        return ([p for p in places if p[0] == query]
+                or [p for p in places if p[0].casefold() == q]
+                or [p for p in places if q and q in p[0].casefold()])
+
     def place_bbox(self, name, radius):
-        """Kwadrat o połowie boku `radius` [m] wokół miejscowości (None, gdy brak)."""
-        for n, _, x, y in self.places():
-            if n == name:
+        """Kwadrat o połowie boku `radius` [m] wokół miejscowości (None, gdy brak).
+        Nazwę dopasowujemy dokładnie lub bez rozróżniania wielkości liter (nie po fragmencie)."""
+        q = name.strip().casefold()
+        for n, _, x, y in self.find_places(name):
+            if n.casefold() == q:
                 return (x - radius, y - radius, x + radius, y + radius)
         return None
 
